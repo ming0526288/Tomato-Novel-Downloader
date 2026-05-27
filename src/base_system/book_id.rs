@@ -3,6 +3,8 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+use crate::network_parser::medabc::normalize_medabc_book_id;
+
 static RE_URL: OnceLock<Regex> = OnceLock::new();
 static RE_QS: OnceLock<Regex> = OnceLock::new();
 static RE_PAGE: OnceLock<Regex> = OnceLock::new();
@@ -67,6 +69,10 @@ pub fn parse_book_id(input: &str) -> Option<String> {
         return None;
     }
 
+    if let Some(id) = normalize_medabc_book_id(trimmed) {
+        return Some(id);
+    }
+
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Some(trimmed.to_string());
     }
@@ -76,6 +82,10 @@ pub fn parse_book_id(input: &str) -> Option<String> {
         .find(trimmed)
         .map(|m| m.as_str())
         .unwrap_or(trimmed);
+
+    if let Some(id) = normalize_medabc_book_id(target) {
+        return Some(id);
+    }
 
     if let Some(caps) = re_qs().captures(target) {
         return caps.get(2).map(|m| m.as_str().to_string());
@@ -155,6 +165,14 @@ mod tests {
     fn parse_book_id_from_share_page_url() {
         let url = "https://changdunovel.com/ug/pages/book-share?share_type=11&aid=1967&book_id=7423591956359416856";
         assert_eq!(parse_book_id(url), Some("7423591956359416856".into()));
+    }
+
+    #[test]
+    fn parse_medabc_book_id_from_url() {
+        assert_eq!(
+            parse_book_id("https://m.medabc.com.cn/novel/202848/"),
+            Some("medabc_202848".into())
+        );
     }
 
     #[test]

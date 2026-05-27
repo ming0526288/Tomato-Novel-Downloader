@@ -25,6 +25,7 @@ use crate::base_system::download_history::{DownloadHistoryRecord, append_downloa
 use crate::book_parser::book_manager::BookManager;
 use crate::book_parser::finalize_utils;
 use crate::book_parser::parser::ContentParser;
+use crate::network_parser::medabc::{MedabcSession, is_medabc_book_id};
 
 use super::progress::{make_reporter, segment_enabled};
 use super::segment_pool::{
@@ -733,8 +734,15 @@ pub(crate) fn download_chapters_into_manager(
     reporter: &mut ProgressReporter,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<DownloadResult> {
+    let medabc_source = is_medabc_book_id(book_id);
+    if medabc_source {
+        reporter.snapshot.comment_total = 0;
+        reporter.snapshot.comment_fetch = 0;
+        reporter.snapshot.comment_saved = 0;
+        reporter.emit();
+    }
     // 初始化段评进度：以磁盘缓存为准，避免断点续传时"假满"。
-    if segment_enabled(config) && reporter.snapshot.comment_total > 0 {
+    if !medabc_source && segment_enabled(config) && reporter.snapshot.comment_total > 0 {
         let seg_dir = manager.book_folder().join("segment_comments");
         let _ = std::fs::create_dir_all(&seg_dir);
         let cached = count_segment_comment_cache_files(&seg_dir);
@@ -749,17 +757,21 @@ pub(crate) fn download_chapters_into_manager(
 
     debug!(target: "download", pending = pending_chapters.len(), total = reporter.snapshot.chapter_total, "待下载章节统计");
 
-    let item_versions = directory_raw
-        .map(extract_item_version_map)
-        .unwrap_or_default();
-    let status_dir = manager.book_folder().to_path_buf();
-    let mut seg_pool = SegmentCommentPool::new(
-        config.clone(),
-        book_id.to_string(),
-        status_dir,
-        item_versions,
-        cancel.cloned(),
-    );
+    let mut seg_pool = if medabc_source {
+        None
+    } else {
+        let item_versions = directory_raw
+            .map(extract_item_version_map)
+            .unwrap_or_default();
+        let status_dir = manager.book_folder().to_path_buf();
+        SegmentCommentPool::new(
+            config.clone(),
+            book_id.to_string(),
+            status_dir,
+            item_versions,
+            cancel.cloned(),
+        )
+    };
 
     // 段评与正文同时开始：先为缺失缓存的章节提交段评抓取任务。
     if let Some(pool) = seg_pool.as_ref() {
@@ -782,20 +794,44 @@ pub(crate) fn download_chapters_into_manager(
         return Ok(DownloadResult::default());
     }
 
-    #[cfg(feature = "official-api")]
-    let result = if config.use_official_api {
-        let client = FanqieClient::new().context("init FanqieClient")?;
-        let downloader = ChapterDownloader::new(book_id, config.clone(), client);
-        downloader.download_book(
-            manager,
+    let result = if medabc_source {
+        download_medabc_flow(
+            config,
+            book_id,
             book_name,
+            manager,
             pending_chapters,
+            directory_raw,
             reporter,
             cancel,
-            seg_pool.as_mut(),
         )
     } else {
-        download_third_party_flow(
+        #[cfg(feature = "official-api")]
+        let result = if config.use_official_api {
+            let client = FanqieClient::new().context("init FanqieClient")?;
+            let downloader = ChapterDownloader::new(book_id, config.clone(), client);
+            downloader.download_book(
+                manager,
+                book_name,
+                pending_chapters,
+                reporter,
+                cancel,
+                seg_pool.as_mut(),
+            )
+        } else {
+            download_third_party_flow(
+                config,
+                book_name,
+                manager,
+                pending_chapters,
+                reporter,
+                cancel,
+                seg_pool.as_ref(),
+            )
+        };
+
+        #[cfg(not(feature = "official-api"))]
+        let result = download_third_party_flow(
             config,
             book_name,
             manager,
@@ -803,19 +839,10 @@ pub(crate) fn download_chapters_into_manager(
             reporter,
             cancel,
             seg_pool.as_ref(),
-        )
-    };
+        );
 
-    #[cfg(not(feature = "official-api"))]
-    let result = download_third_party_flow(
-        config,
-        book_name,
-        manager,
-        pending_chapters,
-        reporter,
-        cancel,
-        seg_pool.as_ref(),
-    );
+        result
+    };
 
     if let Some(pool) = seg_pool.as_mut() {
         pool.shutdown(reporter);
@@ -825,6 +852,76 @@ pub(crate) fn download_chapters_into_manager(
 }
 
 /// 第三方 API 模式下载流程（提取以避免 `#[cfg]` 块之间代码重复）。
+fn download_medabc_flow(
+    config: &Config,
+    book_id: &str,
+    book_name: &str,
+    manager: &mut BookManager,
+    pending_chapters: &[ChapterRef],
+    directory_raw: Option<&Value>,
+    reporter: &mut ProgressReporter,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<DownloadResult> {
+    let _ = config;
+    let session = MedabcSession::new(book_id)?;
+    let chapter_url_map = directory_raw
+        .and_then(|raw| raw.get("chapters"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Value::as_str)?;
+                    let url = item.get("url").and_then(Value::as_str)?;
+                    Some((id.to_string(), url.to_string()))
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+
+    let mut result = DownloadResult::default();
+    for group in build_dynamic_chapter_groups(pending_chapters) {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(anyhow!("鐢ㄦ埛鍋滄涓嬭浇"));
+        }
+
+        for ch in group {
+            let Some(url) = chapter_url_map.get(&ch.id) else {
+                log_failed_chapter(ch, "medabc chapter url missing");
+                manager.save_error_chapter(&ch.id, &ch.title);
+                result.failed += 1;
+                reporter.inc_saved();
+                continue;
+            };
+
+            match session.fetch_chapter_with_retry(url) {
+                Ok((title, content_html)) => {
+                    let cleaned = ContentParser::clean_xhtml(&content_html, &title);
+                    manager.save_chapter(&ch.id, &title, &cleaned);
+                    manager.append_downloaded_chapter(&ch.id, &title, &cleaned);
+                    result.success += 1;
+                }
+                Err(err) => {
+                    log_failed_chapter(ch, &err.to_string());
+                    manager.save_error_chapter(&ch.id, &ch.title);
+                    result.failed += 1;
+                }
+            }
+            reporter.inc_saved();
+        }
+
+        reporter.inc_group();
+        manager.save_download_status();
+    }
+
+    info!(
+        target: "download",
+        "medabc conservative download finished: {} ({} chapters)",
+        book_name,
+        pending_chapters.len()
+    );
+    Ok(result)
+}
+
 fn download_third_party_flow(
     config: &Config,
     book_name: &str,

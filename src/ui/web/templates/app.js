@@ -200,6 +200,9 @@ function parseBookId(input) {
   const page = target.match(/\/page\/([0-9]+)/i);
   if (page && page[1]) return page[1];
 
+  const medabc = target.match(/^https?:\/\/(?:m\.)?medabc\.com\.cn\/novel\/([0-9]+)(?:\/|\.html|\/[0-9]+\.html|$)/i);
+  if (medabc && medabc[1]) return `medabc_${medabc[1]}`;
+
   // Short link (e.g. https://changdunovel.com/t/E_HDbOHpMJA/) – return the URL so
   // the server can follow the redirect and extract the book ID.
   // Restrict to known share-link hosts to prevent forwarding arbitrary URLs.

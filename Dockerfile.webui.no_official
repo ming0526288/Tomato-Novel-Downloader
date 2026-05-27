@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.6
+
+FROM rust:1.92.0-bookworm AS builder
+
+WORKDIR /workspace/Tomato-Novel-Downloader
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . /workspace/Tomato-Novel-Downloader
+
+# Build with the no-official manifest so the missing private dependency is not required.
+RUN cp Cargo_no_official.toml Cargo.toml
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --no-default-features --features no-official-api,docker
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY --from=builder /workspace/Tomato-Novel-Downloader/target/release/tomato-novel-downloader /app/tomato-novel-downloader
+COPY docker-entrypoint-webui.sh /app/entrypoint.sh
+
+RUN chmod +x /app/entrypoint.sh
+
+ENV TOMATO_WEB_ADDR=0.0.0.0:18423
+ENV TOMATO_DATA_DIR=
+ENV TOMATO_WEB_PASSWORD=
+
+EXPOSE 18423
+
+ENTRYPOINT ["/app/entrypoint.sh"]

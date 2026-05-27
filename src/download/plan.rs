@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::base_system::book_paths;
 use crate::base_system::context::Config;
 use crate::base_system::json_extract;
+use crate::network_parser::medabc::{fetch_book as fetch_medabc_book, is_medabc_book_id};
 use crate::network_parser::network::{FanqieWebConfig, FanqieWebNetwork};
 
 use super::models::{
@@ -36,6 +37,9 @@ pub fn prepare_download_plan(
     meta_hint: BookMeta,
 ) -> Result<DownloadPlan> {
     info!(target: "download", book_id, "准备下载计划");
+    if is_medabc_book_id(book_id) {
+        return prepare_download_plan_medabc(config, book_id, meta_hint);
+    }
     let directory = DirectoryClient::new().context("init DirectoryClient")?;
     let (dir_url, _content_urls) = resolve_api_urls(config)?;
     let api_url = dir_url.as_deref();
@@ -127,6 +131,9 @@ pub fn prepare_download_plan(
     meta_hint: BookMeta,
 ) -> Result<DownloadPlan> {
     info!(target: "download", book_id, "准备下载计划（no-official）");
+    if is_medabc_book_id(book_id) {
+        return prepare_download_plan_medabc(config, book_id, meta_hint);
+    }
     prepare_download_plan_web(config, book_id, meta_hint)
 }
 
@@ -245,6 +252,25 @@ fn prepare_download_plan_web(
         meta: completed_meta,
         chapters: std::mem::take(&mut chapters),
         _raw: raw,
+    })
+}
+
+fn prepare_download_plan_medabc(
+    config: &Config,
+    book_id: &str,
+    meta_hint: BookMeta,
+) -> Result<DownloadPlan> {
+    let book = fetch_medabc_book(book_id)?;
+    let mut meta = merge_meta_prefer_hint_name(book.meta, meta_hint);
+    if let Some(preferred_name) = config.pick_preferred_book_name(&meta) {
+        meta.book_name = Some(preferred_name);
+    }
+
+    Ok(DownloadPlan {
+        book_id: book.canonical_book_id,
+        meta,
+        chapters: book.chapters,
+        _raw: book.raw,
     })
 }
 
